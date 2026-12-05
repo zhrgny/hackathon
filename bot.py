@@ -1,32 +1,79 @@
 import json
 import math
+import os
 import sys
 
+# --- Ayarlanabilir parametreler (test ile seçildi) ---
+P = {
+    "CORNER": 0.98,      # viraj hızı güvenlik payı (μ ölçülünce)
+    "CORNER0": 0.86,     # μ henüz ölçülmeden
+    "BRAKE": 0.95,       # fren ivmesi payı (μ·g'nin oranı)
+    "LOOK": 2,           # hedef hız için ileri bakılan nokta sayısı
+    "KP": 0.6,           # orantılı gaz kazancı
+    "BRAKE_GAIN": 4.0,   # fren hassasiyeti (m/s)
+    "LOOKF": 1.6,
+    "LMIN": 11.0,
+    "LMAX": 90.0,
+    "GLO": 2.3,
+    "GHI": 1.7,
+    "SLIP": 0.25,
+    "APEX": 0.9,
+    "INT": 80.0,
+    "MARGIN": 2.15,
+    "RK": 6,
+    "RAINAHEAD": 0.1,
+    "RESTALE": 0.08,
+    "PROBE_CD": 6,
+    "LINE": 0,           # 0: sezgisel çizgi, 1: minimum eğrilik
+    "ITER": 1500,
+    "LM": 2.2,           # çizginin pist kenarına bıraktığı pay (m)
+    "LT": 1.0,          # direksiyon hedefi: kaç saniye ileri
+    "YCL": 1.0,         # dönüş hızı, kaymasız sınırın oranı
+    "BTRIG": 0.95,
+    "LMODE": 1,
+    "REC_OFF": 9.0,
+    "AV_LAT": 3.6,
+    "AV_T": 1.0,
+    "AV_GAP": 4.2,
+    "AV_EDGE": 1.8,
+    "FOLLOW": 12.0,
+    "SIDE": 0.5,
+    "LINEOPT": 0,
+    "RES": 0,
+    "BCAP": 0.99,       # fren tetikleme: gereken / mevcut yavaşlama
+}
+P["G_INT"] = [50.0, 80.0, 120.0]
+P["G_APEX"] = [0.8, 0.9, 1.0]
+P["G_MARGIN"] = [1.9, 2.3]
+for _k in list(P):
+    if _k.startswith("G_"):
+        continue
+    if "BOT_" + _k in os.environ:
+        P[_k] = float(os.environ["BOT_" + _k])
 
-def wrap(angle: float) -> float:
-    return (angle + math.pi) % (2.0 * math.pi) - math.pi
+DBG = 'BOT_DBG' in os.environ
+YAW_MAX_D = 2.0
+YAW_FULL_D = 8.0
 
 
-def dist(p1, p2) -> float:
+def wrap(a):
+    return (a + math.pi) % (2.0 * math.pi) - math.pi
+
+
+def dist(p1, p2):
     return math.hypot(p2[0] - p1[0], p2[1] - p1[1])
 
 
-def circumradius(a, b, c) -> float:
-    """Üç noktanın oluşturduğu çemberin yarıçapı (m)."""
-    ab = dist(a, b)
-    bc = dist(b, c)
-    ca = dist(c, a)
+def circumradius(a, b, c):
+    ab, bc, ca = dist(a, b), dist(b, c), dist(c, a)
     cross = abs((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]))
     if cross < 1e-6:
         return 1e6
     return (ab * bc * ca) / (2.0 * cross)
 
 
-def signed_curvature(a, b, c) -> float:
-    """İşaretli eğrilik: pozitif = sola viraj, negatif = sağa viraj."""
-    ab = dist(a, b)
-    bc = dist(b, c)
-    ca = dist(c, a)
+def signed_curvature(a, b, c):
+    ab, bc, ca = dist(a, b), dist(b, c), dist(c, a)
     cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
     denom = ab * bc * ca
     if denom < 1e-6:
@@ -35,293 +82,537 @@ def signed_curvature(a, b, c) -> float:
 
 
 def build_racing_line(points):
-    """
-    118.1 puanlık kararlı V2 yarış çizgisini korur ve sadece viraj girişlerinde
-    kontrollü dışa açılma (Out-In-Out) ekler.
-    """
     n = len(points)
-    racing_pts = []
-    tangents = []
     normals = []
-
     for i in range(n):
         p_prev = points[(i - 1) % n]
         p_next = points[(i + 1) % n]
         dx = p_next[0] - p_prev[0]
         dy = p_next[1] - p_prev[1]
         length = math.hypot(dx, dy) or 1.0
-        tx, ty = dx / length, dy / length
-        nx, ny = -ty, tx
-        tangents.append((tx, ty))
-        normals.append((nx, ny))
+        normals.append((-dy / length, dx / length))
 
-    # 1. Yerel viraj içi (Apex) hedefi
-    apex_offsets = [0.0] * n
-    curv_list = [0.0] * n
+    apex = [0.0] * n
+    curv = [0.0] * n
     for i in range(n):
-        p_prev = points[(i - 4) % n]
-        p_curr = points[i]
-        p_next = points[(i + 4) % n]
-        k = signed_curvature(p_prev, p_curr, p_next)
-        curv_list[i] = k
+        k = signed_curvature(points[(i - 4) % n], points[i], points[(i + 4) % n])
+        curv[i] = k
+        half_w = points[i][2] * 0.5
+        kerb = points[i][4]
+        max_left = half_w - P["MARGIN"] + (1.1 if kerb == 1 else 0.0)
+        max_right = half_w - P["MARGIN"] + (1.1 if kerb == 2 else 0.0)
+        t = max(-1.0, min(1.0, k * P["INT"]))
+        apex[i] = t * (max_left if t > 0 else max_right) * P["APEX"]
 
-        width = p_curr[2]
-        kerb = p_curr[4]
-        half_w = width * 0.5
-
-        max_left = half_w - 2.15 + (1.1 if kerb == 1 else 0.0)
-        max_right = half_w - 2.15 + (1.1 if kerb == 2 else 0.0)
-
-        turn_intensity = max(-1.0, min(1.0, k * 38.0))
-        if turn_intensity > 0:
-            apex_offsets[i] = turn_intensity * max_left * 0.78
-        else:
-            apex_offsets[i] = turn_intensity * max_right * 0.78
-
-    # 2. Viraja girmeden 25-40m önce hafif dışa açılma (Out-In-Out)
-    combined_offsets = apex_offsets[:]
+    comb = apex[:]
     for i in range(n):
-        # Önümüzdeki 6. noktada (yaklaşık 30m ileride) keskin bir viraj başlıyorsa ve şu an düzdeysek
-        if abs(curv_list[i]) < 0.008:
-            future_k = curv_list[(i + 6) % n]
-            if abs(future_k) > 0.015:
-                half_w = points[i][2] * 0.5
-                safe_out = max(0.0, half_w - 2.4)
-                # Viraj sola ise (+), hafif sağa (-) açıl
-                out_shift = -math.copysign(min(safe_out * 0.45, 3.2), future_k)
-                combined_offsets[i] += out_shift
+        if abs(curv[i]) < 0.008:
+            fk = curv[(i + 6) % n]
+            if abs(fk) > 0.015:
+                safe_out = max(0.0, points[i][2] * 0.5 - 2.4)
+                comb[i] += -math.copysign(min(safe_out * 0.45, 3.2), fk)
 
-    # 3. Pürüzsüzleştirme
-    smooth_offsets = [0.0] * n
+    offs = [0.0] * n
     for i in range(n):
         acc = 0.0
-        w_sum = 0.0
+        ws = 0.0
         for d in range(-6, 7):
             w = 7 - abs(d)
-            acc += combined_offsets[(i + d) % n] * w
-            w_sum += w
-        smooth_offsets[i] = acc / w_sum
+            acc += comb[(i + d) % n] * w
+            ws += w
+        offs[i] = acc / ws
 
-    for i in range(n):
-        nx, ny = normals[i]
-        rx = points[i][0] + nx * smooth_offsets[i]
-        ry = points[i][1] + ny * smooth_offsets[i]
-        racing_pts.append((rx, ry))
+    rk = int(P["RK"])
+    if P["LINE"] >= 1:
+        offs = min_curv_offsets(points, normals, offs)
+    racing = [(points[i][0] + normals[i][0] * offs[i], points[i][1] + normals[i][1] * offs[i]) for i in range(n)]
+    radii = [circumradius(racing[(i - rk) % n], racing[i], racing[(i + rk) % n]) for i in range(n)]
+    seg = [dist(racing[i], racing[(i + 1) % n]) for i in range(n)]
+    return racing, normals, offs, radii, seg
 
-    return racing_pts, tangents, normals, smooth_offsets
 
-
-def compute_speed_profile(points, racing_pts, constants, mu_asphalt, mu_gravel, tyre_factor=1.0):
+def min_curv_offsets(points, normals, offs):
+    """Elastik bant: yolu düzleştirerek eğriliği en aza indirir, pist sınırları içinde kalır."""
     n = len(points)
-    g = constants.get("G", 9.81)
-    brake_accel = constants.get("BRAKE_ACCEL", 14.0)
-    downforce = constants.get("DOWNFORCE", 0.0)
-    rev_limit = constants.get("REV_LIMIT_SPEED", 75.0)
-    tyre_grip = constants.get("TYRE_GRIP", 1.0) * tyre_factor
-
-    eff_asphalt = mu_asphalt * tyre_grip
-    eff_gravel = mu_gravel * tyre_grip
-
-    max_speeds = [rev_limit] * n
-    k = 3
+    lo = [0.0] * n
+    hi = [0.0] * n
     for i in range(n):
-        r = circumradius(racing_pts[(i - k) % n], racing_pts[i], racing_pts[(i + k) % n])
-        surface = points[i][3]
-        mu = eff_gravel if surface == 1 else eff_asphalt
+        hw = points[i][2] * 0.5
+        kerb = points[i][4]
+        m = P["LM"]
+        hi[i] = max(0.0, hw - m + (1.5 if kerb == 1 else 0.0))
+        lo[i] = -max(0.0, hw - m + (1.5 if kerb == 2 else 0.0))
+    px = [p[0] for p in points]
+    py = [p[1] for p in points]
+    nx = [q[0] for q in normals]
+    ny = [q[1] for q in normals]
+    o = list(offs)
+    for _ in range(int(P["ITER"])):
+        for i in range(n):
+            a = (i - 1) % n
+            b = (i + 1) % n
+            mx = 0.5 * (px[a] + nx[a] * o[a] + px[b] + nx[b] * o[b])
+            my = 0.5 * (py[a] + ny[a] * o[a] + py[b] + ny[b] * o[b])
+            t = (mx - px[i]) * nx[i] + (my - py[i]) * ny[i]
+            o[i] = lo[i] if t < lo[i] else hi[i] if t > hi[i] else t
+    return o
 
-        v = math.sqrt(mu * g * r)
-        for _ in range(3):
-            dyn_mu = mu * max(0.5, 1.0 + downforce * (v * v))
-            v = math.sqrt(dyn_mu * g * r)
 
-        # Duvara çarpmayı ve hasarı önleyen optimum güvenlik marjı (%90.8)
-        max_speeds[i] = min(rev_limit, v * 0.908)
+def tyre_factor(distance, c):
+    life = c.get("TYRE_LIFE", 8000.0)
+    used = min(distance, life) / life
+    f = c.get("TYRE_GRIP", 1.0) * (1.0 - c.get("TYRE_WEAR", 0.03) * used)
+    if distance > life:
+        f *= 1.0 - c.get("TYRE_CLIFF", 0.2) * min(1.0, (distance - life) / c.get("TYRE_CLIFF_LENGTH", 800.0))
+    return f
 
-    safe_brake = brake_accel * 0.79
+
+def speed_profile(points, radii, seg, c, mu_a, mu_g, tf, corner):
+    n = len(points)
+    g = c.get("G", 9.81)
+    brake = c.get("BRAKE_ACCEL", 14.0)
+    df = c.get("DOWNFORCE", 0.0)
+    drag = c.get("DRAG", 0.0008)
+    vmax = min(c.get("REV_LIMIT_SPEED", 75.0), 80.0)
+    mus = [(mu_g if p[3] == 1 else mu_a) * tf for p in points]
+    vs = [0.0] * n
+    for i in range(n):
+        mu = mus[i]
+        r = radii[i]
+        if df > 0:
+            denom = 1.0 / r - mu * df * g
+            v = math.sqrt(mu * g / denom) if denom > 1e-9 else vmax
+        elif df < 0:
+            v = math.sqrt(mu * g * r)
+            for _ in range(4):
+                v = math.sqrt(mu * max(0.5, 1.0 + df * v * v) * g * r)
+        else:
+            v = math.sqrt(mu * g * r)
+        vs[i] = min(vmax, v * corner)
+    bf = P["BRAKE"]
     for _ in range(2):
         for i in range(n - 1, -1, -1):
-            nxt = (i + 1) % n
-            ds = dist(racing_pts[i], racing_pts[nxt])
-            v_allowed = math.sqrt(max_speeds[nxt] ** 2 + 2.0 * safe_brake * ds)
-            if v_allowed < max_speeds[i]:
-                max_speeds[i] = v_allowed
+            j = (i + 1) % n
+            vj = vs[j]
+            mu = min(mus[i], mus[j])
+            a = min(brake, mu * max(0.5, 1.0 + df * vj * vj) * g) * bf + drag * vj * vj
+            v = math.sqrt(vj * vj + 2.0 * a * seg[i])
+            if v < vs[i]:
+                vs[i] = v
+    return vs
 
-    return max_speeds
+
+class Grip:
+    """Bir yüzeyin tutunması: kuru μ ve yağmur kaybı (wetLoss), ölçümlerden çözülür."""
+
+    def __init__(self, mu_lo, l_lo, l_hi, k):
+        self.mu_lo = mu_lo
+        self.l_lo = l_lo * k
+        self.l_hi = l_hi * k
+        self.dry = None      # yağmursuz ölçülen μ
+        self.wa = None       # ilk ıslak ölçüm (r, μ)
+        self.wb = None       # son ıslak ölçüm (r, μ)
+        self.last_r = None   # son ölçümdeki yağmur
+
+    def add(self, r, m):
+        self.last_r = r
+        if r < 0.005:
+            self.dry = m
+        else:
+            if self.wa is None or abs(r - self.wa[0]) < 0.02:
+                self.wa = (r, m)
+            self.wb = (r, m)
+
+    def known(self):
+        return self.dry is not None or self.wb is not None
+
+    def stale(self, r):
+        return self.last_r is None or abs(r - self.last_r) > P["RESTALE"]
+
+    def loss(self):
+        if self.dry is not None and self.wb is not None and self.wb[0] > 0.05:
+            L = (1.0 - self.wb[1] / self.dry) / self.wb[0]
+            return min(self.l_hi, max(self.l_lo, L))
+        if self.wa is not None and self.wb is not None and abs(self.wa[0] - self.wb[0]) > 0.2:
+            (ra, va), (rb, vb) = self.wa, self.wb
+            den = va * rb - vb * ra
+            if abs(den) > 1e-9:
+                L = (va - vb) / den
+                return min(self.l_hi, max(self.l_lo, L))
+        return None
+
+    def predict(self, r):
+        L = self.loss()
+        if self.dry is not None:
+            return self.dry * (1.0 - r * (self.l_hi if L is None else L))
+        if self.wb is not None:
+            rb, vb = self.wb
+            if L is not None:
+                return vb * (1.0 - r * L) / (1.0 - rb * L)
+            return min(vb * (1.0 - r * q) / (1.0 - rb * q) for q in (self.l_lo, self.l_hi))
+        return self.mu_lo * (1.0 - r * self.l_hi)
+
+    def dbg(self):
+        return f"[d={self.dry} w={self.wb} L={self.loss()}]"
 
 
-def get_tyre_factor(distance: float, constants: dict) -> float:
-    tyre_life = constants.get("TYRE_LIFE", 8000.0)
-    tyre_wear = constants.get("TYRE_WEAR", 0.03)
-    tyre_cliff = constants.get("TYRE_CLIFF", 0.2)
-    cliff_len = constants.get("TYRE_CLIFF_LENGTH", 800.0)
 
-    used = min(distance, tyre_life) / tyre_life
-    factor = 1.0 - tyre_wear * used
-    if distance > tyre_life:
-        factor *= 1.0 - tyre_cliff * min(1.0, (distance - tyre_life) / cliff_len)
-    return factor
+def profile2(points, radii, seg, c, mu_a, mu_g, tf, corner):
+    """Her yarış çizgisi noktası için en yüksek hız: viraj sınırı + sürtünme çemberiyle geriye fren."""
+    n = len(points)
+    g = c.get("G", 9.81)
+    brake = c.get("BRAKE_ACCEL", 14.0)
+    df = c.get("DOWNFORCE", 0.0)
+    drag = c.get("DRAG", 0.0008)
+    vmax = min(c.get("REV_LIMIT_SPEED", 75.0), 85.0)
+    mus = [(mu_g if p[3] == 1 else mu_a) * tf for p in points]
+    vs = [0.0] * n
+    for i in range(n):
+        mu = mus[i]
+        k = 1.0 / radii[i]
+        if df > 0:
+            den = k - mu * g * df
+            v = math.sqrt(mu * g / den) if den > 1e-9 else vmax
+        else:
+            v = math.sqrt(mu * g / max(k, 1e-9))
+            for _ in range(4):
+                v = math.sqrt(mu * max(0.5, 1.0 + df * v * v) * g / max(k, 1e-9))
+        if P["RES"] > 0:
+            roll = 0.05 if points[i][3] == 1 else 0.01
+            v = min(v, vmax)
+            for _ in range(3):
+                am = mu * max(0.5, 1.0 + df * v * v) * g
+                res = (drag * v * v + roll * v) * P["RES"]
+                v = math.sqrt(radii[i] * math.sqrt(max(0.09 * am * am, am * am - res * res)))
+        vs[i] = min(vmax, v * corner)
+    bf = P["BRAKE"]
+    for _ in range(2):
+        for i in range(n - 1, -1, -1):
+            j = (i + 1) % n
+            vj = vs[j]
+            mu = min(mus[i], mus[j]) * max(0.5, 1.0 + df * vj * vj) * g
+            lat = vj * vj / radii[j]
+            a = math.sqrt(max(0.0, mu * mu - lat * lat))
+            a = min(brake, a) * bf + drag * vj * vj
+            v = math.sqrt(vj * vj + 2.0 * a * seg[i])
+            if v < vs[i]:
+                vs[i] = v
+    return vs
+
+
+def ideal_lap(points, radii, seg, c):
+    vs = profile2(points, radii, seg, c, 1.0, 0.65, 1.0, 1.0)
+    n = len(points)
+    acc = c.get("ENGINE_ACCEL", 9.0)
+    pw = c.get("ENGINE_POWER", 225.0)
+    drag = c.get("DRAG", 0.0008)
+    v = vs[0]
+    t = 0.0
+    for rep in range(2):
+        t = 0.0
+        for i in range(n):
+            j = (i + 1) % n
+            a = min(acc, pw / max(v, 1.0)) - drag * v * v
+            v2 = min(vs[j], math.sqrt(max(0.0, v * v + 2.0 * a * seg[i])))
+            t += 2.0 * seg[i] / max(v + v2, 0.1)
+            v = v2
+    return t
+
+
+def best_line(points, c):
+    best = None
+    for it in P["G_INT"]:
+        for ap in P["G_APEX"]:
+            for mg in P["G_MARGIN"]:
+                P["INT"], P["APEX"], P["MARGIN"] = it, ap, mg
+                res = build_racing_line(points)
+                t = ideal_lap(points, res[3], res[4], c)
+                if best is None or t < best[0]:
+                    best = (t, res, (it, ap, mg))
+    if DBG:
+        print(f"LINE {best[2]} {best[0]:.2f}", file=sys.stderr)
+    return best[1]
 
 
 def main():
-    init_line = sys.stdin.readline()
-    if not init_line:
-        return
-    init = json.loads(init_line)
-
+    init = json.loads(sys.stdin.readline())
     me = init["you"]
     points = init["track"]["points"]
     n = len(points)
-    constants = init.get("constants", {})
+    c = init.get("constants", {})
     dt = init.get("dt", 0.05)
-    g = constants.get("G", 9.81)
+    g = c.get("G", 9.81)
+    yaw_grip = c.get("YAW_GRIP", 1.1)
+    yaw_max = c.get("YAW_MAX", YAW_MAX_D)
+    yaw_full = c.get("YAW_FULL_SPEED", YAW_FULL_D)
+    df = c.get("DOWNFORCE", 0.0)
+    kerb_grip = c.get("KERB_GRIP", 0.85)
+    eng_acc = c.get("ENGINE_ACCEL", 9.0)
+    eng_pow = c.get("ENGINE_POWER", 225.0)
+    brake_acc = c.get("BRAKE_ACCEL", 14.0)
+    dpl = c.get("DAMAGE_POWER_LOSS", 0.5)
+    setup = init.get("setup", {})
+    overboost = setup.get("boost") == "overboost"
 
-    racing_pts, tangents, normals, base_offsets = build_racing_line(points)
+    if P["LINEOPT"] > 0:
+        racing, normals, offs, radii, seg = best_line(points, c)
+    else:
+        racing, normals, offs, radii, seg = build_racing_line(points)
+    cum = [0.0] * (n + 1)
+    for i in range(n):
+        cum[i + 1] = cum[i] + seg[i]
+    total = cum[n]
 
-    est_mu_asphalt = 0.97
-    est_mu_gravel = 0.56
-    last_tyre_factor = 1.0
+    wet_k = 0.3 if setup.get("tyres") == "wet" else 1.0
+    grip = [Grip(0.95, 0.25, 0.40, wet_k), Grip(0.55, 0.10, 0.20, wet_k)]
+    corner = P["CORNER0"]
+    prof_key = None
+    vs = profile2(points, radii, seg, c, 0.95 * 0.6, 0.55 * 0.8, tyre_factor(0.0, c), corner)
 
-    max_speeds = compute_speed_profile(
-        points, racing_pts, constants, est_mu_asphalt, est_mu_gravel, last_tyre_factor
-    )
-
-    last_idx = 0
-    prev_vx = None
-    prev_vy = None
-    prev_surface = None
-    profile_dirty = False
+    last = 0
+    prev = None
+    probe_cd = 0
+    stuck = 0
+    rev_t = 0
+    lt = P["LT"]
 
     for line in sys.stdin:
         msg = json.loads(line)
         if msg.get("type") != "tick":
             continue
-
         cars = msg["cars"]
-        car = next(c for c in cars if c["id"] == me)
+        car = next(cc for cc in cars if cc["id"] == me)
         if car.get("finished") or car.get("dnf"):
+            print("0 0", flush=True)
             continue
 
         x, y = car["x"], car["y"]
         vx, vy = car["vx"], car["vy"]
         speed = math.hypot(vx, vy)
         heading = car["heading"]
+        ch, sh = math.cos(heading), math.sin(heading)
+        vlong = vx * ch + vy * sh
         surface = car.get("surface", 0)
         distance = car.get("distance", 0.0)
+        rain = float(msg.get("rain", 0.0) or 0.0)
 
-        if prev_vx is not None and speed > 12.0:
-            ax = (vx - prev_vx) / dt
-            ay = (vy - prev_vy) / dt
-            total_a = math.hypot(ax, ay)
-            implied_mu = total_a / g
-            if prev_surface == 0 and 0.94 <= implied_mu <= 1.15:
-                if implied_mu > est_mu_asphalt:
-                    est_mu_asphalt = min(1.14, 0.7 * est_mu_asphalt + 0.3 * implied_mu)
-                    profile_dirty = True
-            elif prev_surface == 1 and 0.54 <= implied_mu <= 0.75:
-                if implied_mu > est_mu_gravel:
-                    est_mu_gravel = min(0.74, 0.7 * est_mu_gravel + 0.3 * implied_mu)
-                    profile_dirty = True
+        # --- tutunma ölçümü (dönüş sınırına takılan tick'lerden) ---
+        if prev is not None:
+            ph, pvx, pvy, pst, psurf, pdist, prain = prev
+            pv = pvx * math.cos(ph) + pvy * math.sin(ph)
+            av = abs(pv)
+            if av > 10.0 and psurf in (0, 1, 3):
+                yaw_cmd = abs(pst) * yaw_max * min(1.0, av / yaw_full)
+                yaw_real = abs(wrap(heading - ph)) / dt
+                if yaw_real > 0.02 and yaw_real < yaw_cmd * 0.995:
+                    mu_eff = yaw_real * max(av, 1.0) / (yaw_grip * g)
+                    base = mu_eff / (tyre_factor(pdist, c) * max(0.5, 1.0 + df * pv * pv))
+                    if psurf == 3:
+                        base /= kerb_grip
+                    grip[1 if psurf == 1 else 0].add(prain, base)
 
-        prev_vx, prev_vy, prev_surface = vx, vy, surface
+        r_plan = rain
+        if prev is not None and rain > prev[6]:
+            r_plan = min(1.0, rain + P["RAINAHEAD"])
+        mu_a = grip[0].predict(r_plan)
+        mu_g = grip[1].predict(r_plan)
+        tf = tyre_factor(distance, c)
+        if grip[0].known() and corner != P["CORNER"]:
+            corner = P["CORNER"]
+        key = (round(mu_a, 3), round(mu_g, 3), round(tf, 3), corner)
+        if key != prof_key:
+            prof_key = key
+            vs = profile2(points, radii, seg, c, mu_a, mu_g, tf, corner)
 
-        curr_tyre_factor = get_tyre_factor(distance, constants)
-        if profile_dirty or abs(curr_tyre_factor - last_tyre_factor) > 0.01:
-            last_tyre_factor = curr_tyre_factor
-            max_speeds = compute_speed_profile(
-                points, racing_pts, constants, est_mu_asphalt, est_mu_gravel, last_tyre_factor
-            )
-            profile_dirty = False
+        # şu anki yüzeyin tutunması (ivme hesabı için)
+        if surface == 1:
+            mu_here = mu_g
+        elif surface == 3:
+            mu_here = mu_a * kerb_grip
+        elif surface == 2:
+            mu_here = 0.35 * (1.0 - 0.3 * r_plan)
+        else:
+            mu_here = mu_a
+        mu_here *= tf * max(0.5, 1.0 + df * vlong * vlong)
+        amax = mu_here * g
 
-        best_i = last_idx
-        best_d2 = float("inf")
-        for offset in range(-15, 45):
-            idx = (last_idx + offset) % n
-            dx = points[idx][0] - x
-            dy = points[idx][1] - y
+        # --- yarış çizgisinde en yakın nokta ---
+        bi = last
+        bd = float("inf")
+        for o in range(-8, 25):
+            k = (last + o) % n
+            dx = racing[k][0] - x
+            dy = racing[k][1] - y
             d2 = dx * dx + dy * dy
-            if d2 < best_d2:
-                best_d2 = d2
-                best_i = idx
-        if best_d2 > 900.0:
-            best_i = min(range(n), key=lambda idx: (points[idx][0] - x) ** 2 + (points[idx][1] - y) ** 2)
-        last_idx = best_i
+            if d2 < bd:
+                bd = d2
+                bi = k
+        if bd > 900.0:
+            bi = min(range(n), key=lambda k: (racing[k][0] - x) ** 2 + (racing[k][1] - y) ** 2)
+        last = bi
 
-        lookahead_m = max(11.0, min(40.0, speed * 0.62))
-        steps_ahead = max(2, int(lookahead_m / 5.0))
-        target_idx = (best_i + steps_ahead) % n
+        # --- direksiyon: pure pursuit, kaymasız dönüş sınırıyla ---
+        ld = max(P["LMIN"], speed * lt)
+        ti = bi
+        for _ in range(n):
+            ti = (ti + 1) % n
+            dx = racing[ti][0] - x
+            dy = racing[ti][1] - y
+            if dx * dx + dy * dy >= ld * ld:
+                break
+        tx, ty = racing[ti]
 
-        nx, ny = normals[target_idx]
-        target_offset = base_offsets[target_idx]
-        half_w = points[target_idx][2] * 0.5
-
-        avoid_shift = 0.0
-        min_closing_dist = 999.0
+        # --- diğer arabalar: çarpışma süresine göre sollama ya da takip ---
+        closest = 999.0
+        spd_cap = 1e9
+        side_push = 0.0
+        thr_ttc = 1e9
+        thr_car = None
+        mvx, mvy = vx, vy
         for other in cars:
             if other["id"] == me or other.get("finished") or other.get("dnf"):
                 continue
-            ox, oy = other["x"], other["y"]
-            rel_x = ox - x
-            rel_y = oy - y
-            fwd = rel_x * math.cos(heading) + rel_y * math.sin(heading)
-            lat = -rel_x * math.sin(heading) + rel_y * math.cos(heading)
+            rx = other["x"] - x
+            ry = other["y"] - y
+            fwd = rx * ch + ry * sh
+            lat = -rx * sh + ry * ch
+            if fwd > 60.0 or fwd < -8.0 or abs(lat) > 12.0:
+                continue
+            o_along = other["vx"] * ch + other["vy"] * sh
+            closing = speed - o_along
+            if 0.0 < fwd and abs(lat) < P["AV_LAT"]:
+                if fwd < closest:
+                    closest = fwd
+                if closing > 0.1:
+                    ttc = max(0.0, fwd - 3.2) / closing
+                    if ttc < thr_ttc:
+                        thr_ttc = ttc
+                        thr_car = (other, o_along, fwd)
+            elif abs(fwd) < 4.0 and abs(lat) < 5.0:
+                # yanımızda: hafif uzaklaş
+                side_push += -math.copysign(P["SIDE"], lat) * (5.0 - abs(lat))
+        if thr_car is not None and thr_ttc < P["AV_T"]:
+            other, o_along, fwd = thr_car
+            nx, ny = normals[ti]
+            half = points[ti][2] * 0.5 - P["AV_EDGE"]
+            o_other = (other["x"] - points[ti][0]) * nx + (other["y"] - points[ti][1]) * ny
+            o_me = offs[ti]
+            cands = [o for o in (o_other + P["AV_GAP"], o_other - P["AV_GAP"]) if -half <= o <= half]
+            if cands:
+                newo = min(cands, key=lambda o: abs(o - o_me))
+                tx = points[ti][0] + nx * newo
+                ty = points[ti][1] + ny * newo
+            else:
+                spd_cap = max(0.0, o_along - 0.5) if fwd < P["FOLLOW"] else o_along + 2.0
+        if side_push != 0.0:
+            nx, ny = normals[ti]
+            tx += nx * side_push
+            ty += ny * side_push
 
-            if -2.0 < fwd < 38.0 and abs(lat) < 4.8:
-                other_speed = math.hypot(other["vx"], other["vy"])
-                if other_speed < speed + 3.0 and fwd < min_closing_dist:
-                    min_closing_dist = fwd
-                    other_lat_track = (ox - points[target_idx][0]) * nx + (oy - points[target_idx][1]) * ny
-                    avoid_shift = -4.2 if other_lat_track >= 0 else 4.2
-
-        safe_limit = max(1.0, half_w - 2.05)
-        final_offset = max(-safe_limit, min(safe_limit, target_offset + avoid_shift))
-        target_x = points[target_idx][0] + nx * final_offset
-        target_y = points[target_idx][1] + ny * final_offset
-
-        desired_angle = math.atan2(target_y - y, target_x - x)
-        if speed > 5.0:
-            vel_angle = math.atan2(vy, vx)
-            effective_heading = heading + 0.40 * wrap(vel_angle - heading)
+        dx = tx - x
+        dy = ty - y
+        l2 = math.hypot(dx, dy) or 1.0
+        alpha = wrap(math.atan2(dy, dx) - heading)
+        v_eff = max(abs(vlong), 1.0)
+        yaw_des = 2.0 * v_eff * math.sin(alpha) / l2
+        ylim = P["YCL"] * amax / v_eff
+        if yaw_des > ylim:
+            yaw_des = ylim
+        elif yaw_des < -ylim:
+            yaw_des = -ylim
+        ts = min(1.0, abs(vlong) / yaw_full)
+        if ts > 0.05:
+            steer = yaw_des / (yaw_max * ts)
         else:
-            effective_heading = heading
+            steer = 2.0 * alpha
+        if vlong < -0.5:
+            steer = -steer
+        steer = max(-1.0, min(1.0, steer))
 
-        angle_diff = wrap(desired_angle - effective_heading)
-        steer_gain = 2.3 if speed < 24.0 else 1.7
-        steer = max(-1.0, min(1.0, angle_diff * steer_gain))
-
-        target_speed = min(
-            max_speeds[best_i],
-            max_speeds[(best_i + 1) % n],
-            max_speeds[(best_i + 2) % n],
-        )
-
-        if min_closing_dist < 14.0:
-            target_speed = min(target_speed, speed * 0.85)
-
-        speed_error = target_speed - speed
-        if speed_error >= 0.4:
-            throttle = 1.0
-        elif speed_error >= -0.4:
-            throttle = 0.35
+        # --- hız: en geç frenleme ---
+        a_side = v_eff * abs(yaw_des)
+        avail = math.sqrt(max(0.0, amax * amax - a_side * a_side))
+        req = 0.0
+        sp2 = speed * speed
+        d0 = 0.0
+        j = bi
+        horizon = sp2 / 4.0 + 20.0
+        while d0 < horizon:
+            vj = vs[j]
+            if vj < speed:
+                need = (sp2 - vj * vj) / (2.0 * max(d0, 0.5))
+                if need > req:
+                    req = need
+            d0 += seg[j]
+            j = (j + 1) % n
+            if j == bi:
+                break
+        if P["LMODE"] == 1:
+            target = min(vs[(bi + k) % n] for k in range(int(P["LOOK"]) + 1))
+            target = min(target, spd_cap)
+            err = target - speed
+            if err < -0.3:
+                throttle = -min(1.0, -err / P["BRAKE_GAIN"])
+                throttle = max(throttle, -P["BCAP"] * avail / brake_acc)
+            else:
+                v1 = max(abs(vlong), 1.0)
+                full = min(eng_acc, eng_pow / v1) * (1.0 - dpl * car.get("damage", 0.0))
+                cap = 1.0 if full <= 1e-6 else max(0.0, min(1.0, avail / full))
+                throttle = min(cap, 1.0 if err > 1.0 else max(0.0, 0.3 + err * P["KP"]))
+        elif req > avail * P["BTRIG"] * P["BRAKE"] or vs[bi] < speed - 1.0:
+            throttle = -min(1.0, max(req, 2.0) / brake_acc)
         else:
-            brake_strength = min(1.0, abs(speed_error) / 7.5)
-            turn_penalty = max(0.35, 1.0 - abs(steer) * 0.55)
-            throttle = -brake_strength * turn_penalty
+            v1 = max(abs(vlong), 1.0)
+            full = min(eng_acc, eng_pow / v1) * (1.0 - dpl * car.get("damage", 0.0))
+            throttle = 1.0 if full <= 1e-6 else max(0.0, min(1.0, avail / full))
 
-        upcoming_straight = all(max_speeds[(best_i + s) % n] > 46.0 for s in range(1, 18))
-        boost = (
-            1.0
-            if (throttle > 0.85 and upcoming_straight and abs(steer) < 0.12 and speed > 30.0 and car["energy"] > 0.05)
-            else 0.0
-        )
+        # --- sıkışma kurtarma: uzun süre duruyorsak geri vites ---
+        if speed < 1.5 and throttle > 0.2:
+            stuck += 1
+        elif speed > 4.0:
+            stuck = 0
+        if stuck > 30:
+            rev_t = 45
+            stuck = 0
+        # pistten çok uzaktaysak: yakın noktayı hedefle, gazı sınırlama
+        off = math.sqrt(bd)
+        if off > P["REC_OFF"] and rev_t == 0:
+            k = (bi + 3) % n
+            a2 = wrap(math.atan2(racing[k][1] - y, racing[k][0] - x) - heading)
+            steer = max(-1.0, min(1.0, 3.0 * a2))
+            if abs(a2) > 1.2 and speed < 3.0:
+                rev_t = 30
+            else:
+                throttle = 0.6 if speed < 12.0 else min(throttle, 0.3)
+        if rev_t > 0:
+            rev_t -= 1
+            throttle = -1.0
+            steer = -1.0 if alpha > 0 else 1.0
 
-        print(
-            f"@ line {x:.1f} {y:.1f} {target_x:.1f} {target_y:.1f} #4cc3ff; "
-            f"dot {target_x:.1f} {target_y:.1f} #00ff88; "
-            f"say {speed * 3.6:.0f}/{target_speed * 3.6:.0f} km/h | hasar:{car['damage']*100:.0f}%",
-            file=sys.stderr,
-        )
+        # --- μ ölçüm darbesi ---
+        need = (surface == 0 and grip[0].stale(rain)) or (surface == 1 and grip[1].stale(rain))
+        if need and speed > 14.0 and abs(yaw_des) < 0.05 and probe_cd <= 0 and closest > 30.0:
+            steer = 1.0 if alpha >= 0 else -1.0
+            probe_cd = int(P["PROBE_CD"])
+        probe_cd -= 1
 
-        print(f"{throttle:.4f} {steer:.4f} {boost:.2f}", flush=True)
+        # --- boost ---
+        boost = 0.0
+        if throttle >= 0.999 and abs(yaw_des) < 0.05 and speed > 28.0 and car["energy"] > 0.02:
+            if overboost:
+                ahead = all(vs[(bi + s) % n] > 50.0 for s in range(1, 30))
+            else:
+                ahead = all(vs[(bi + s) % n] > speed + 4.0 for s in range(1, 14))
+            if ahead:
+                boost = 1.0
+
+        if msg["tick"] % 5 == 0:
+            hava = f"YAĞMUR {rain:.2f}" if rain > 0 else "kuru"
+            print(f"@ say {hava} | {speed * 3.6:.0f} km/h | tutunma {mu_a:.2f}", file=sys.stderr, flush=True)
+        if DBG:
+            print(f"T {msg['tick']} {speed:.2f} {vs[bi]:.2f} {throttle:.3f} {steer:.3f} {surface} {bi} {math.sqrt(bd):.2f} {x:.2f} {y:.2f} {req:.2f} {avail:.2f} {yaw_des:.3f} {mu_a:.3f}", file=sys.stderr)
+        prev = (heading, vx, vy, steer, surface, distance, rain)
+        print(f"{throttle:.4f} {steer:.4f} {boost:.0f}", flush=True)
 
 
 if __name__ == "__main__":

@@ -11,8 +11,8 @@
     "wing": 7,
     "gearing": 3.8,
     "boost": "overboost",
-    "rechargeS": 7,
-    "tyres": "medium",
-    "body": "reinforced"
+    "rechargeS": 10,
+    "tyres": "soft",
+    "body": "standard"
   }
 }
