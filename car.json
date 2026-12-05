@@ -1,0 +1,18 @@
+{
+  "name": "Zehra Racing",
+  "number": 42,
+  "look": {
+    "body": "formula",
+    "color": "#e5483f",
+    "accent": "#4cc3ff",
+    "pattern": "stripe"
+  },
+  "setup": {
+    "wing": 7,
+    "gearing": 3.8,
+    "boost": "overboost",
+    "rechargeS": 7,
+    "tyres": "medium",
+    "body": "reinforced"
+  }
+}
